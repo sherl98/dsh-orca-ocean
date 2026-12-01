@@ -1,8 +1,8 @@
 {
   "name": "@sherl98/dsh-orca-ocean",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
-  "description": "A cruising orca drawn in characters or dots dives beneath the surface when you send your first message.",
+  "description": "A dynamic pure-ASCII background of a cruising orca for the new-session page; after the first prompt, it dives Into the Unknown.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

@@ -4,7 +4,7 @@
 
 **Let an ASCII orca swim into your DeepSeek Harness.**
 
-Open **Plugins → Installed plugins → ASCII Orca Cruise** and choose **Characters** or **Dots** under **Orca style**. The plugin remembers your choice. The orca swims on the new-session page, then dives and leaves ripples when you send the first message.
+A dynamic pure-ASCII background of a cruising orca, active only on the new-session page. After the first prompt is sent, the orca dives Into the Unknown.
 
 ![Orca cruising and diving](assets/demo.gif)
 
@@ -18,9 +18,9 @@ The light and dark screenshots are from DeepSeek Harness.
 
 Compatible with DeepSeek Harness `0.2.1-rc.2` and later `0.2.x` releases.
 
-## v0.1.3
+## v0.1.4
 
-Improved the orca’s swimming motion and refined the visuals, with a slight increase in rendering overhead. See the [changelog](CHANGELOG.md).
+Choose characters or dots in the plugin settings. Body characters change less often as the orca swims, and the dots have a similar brightness. The orca dives headfirst, with the flukes following and ripples spreading from each point of contact. See the [changelog](CHANGELOG.md).
 
 ## Install
 
