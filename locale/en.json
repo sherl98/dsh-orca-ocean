@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "ASCII Orca Cruise",
-    "description": "A dynamic pure-ASCII background of a cruising orca, active only on the new-session page. After the first prompt is sent, the orca dives Into the Unknown."
+    "description": "An orca swims across the new-session page and dives when you send your first message. Choose characters or dots in the plugin settings."
   }
 }

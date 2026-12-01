@@ -3,6 +3,18 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    const PACKAGE_NAME = '@sherl98/dsh-orca-ocean';
+    const LOCALE = 'orcaOcean';
+    const BODY_STYLE_KEY = 'dsh-orca-ocean.body-style';
+
+    function readBodyStyle() {
+      try {
+        if (window.localStorage.getItem(BODY_STYLE_KEY) === 'dots') return 'dots';
+      } catch {
+        // Storage can be unavailable in embedded views.
+      }
+      return 'characters';
+    }
 
     // Three quantised fields traced from the reference orca: anti-aliased
     // silhouette coverage, ink-density shading and the white flank patches.
@@ -32,6 +44,9 @@ window.__ModuleLoader__.load({
     const TWO_PI = Math.PI * 2;
     const CAMERA_PLANE = 0.975;
     const CAMERA_LIFT = Math.sqrt(1 - CAMERA_PLANE * CAMERA_PLANE);
+    const ENTRY_LIFT = 0.07;
+    const ENTRY_PITCH = 0.056;
+    const BODY_GLYPH_HZ = 10;
     const GLYPHS = " .'`:;~-+=*xX%8#@";
     const PATCH_GLYPHS = '#%@8';
     const WATER_GLYPHS = '~=-.\'';
@@ -41,6 +56,7 @@ window.__ModuleLoader__.load({
       const t = clamp((x - a) / (b - a), 0, 1);
       return t * t * (3 - 2 * t);
     };
+    const waveRadius = (size, ageFraction) => 3 + size * ageFraction * (2 - ageFraction);
 
     function hash2(x, y) {
       let n = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263);
@@ -136,6 +152,9 @@ window.__ModuleLoader__.load({
     const CSS = `
 .orca-live{position:relative;isolation:isolate}
 .orca-ocean-canvas{position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none;display:block}
+.orca-body-style{display:flex;align-items:center;justify-content:space-between;gap:16px;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:14px;font-weight:500}
+.orca-body-style select{color:inherit;background:var(--dsw-alias-bg-base,Canvas);border:1px solid var(--dsw-alias-border-l,ButtonBorder);border-radius:6px;padding:4px 8px;min-height:32px;font:inherit;font-weight:400}
+@media(pointer:coarse){.orca-body-style select{min-height:44px}}
 .orca-live [data-composer-seat]{background:transparent!important}
 .orca-live [data-composer-card]{
   background:color-mix(in srgb, var(--dsw-specific-input-major) 32%, transparent)!important;
@@ -154,6 +173,7 @@ window.__ModuleLoader__.load({
     class Encounter {
       constructor() {
         this.host = null;
+        this.bodyStyle = readBodyStyle();
         this.canvas = null;
         this.ctx = null;
         this.phase = 'idle';
@@ -350,6 +370,12 @@ window.__ModuleLoader__.load({
         if (this.reduced) this.drawStatic();
       }
 
+      setBodyStyle(style) {
+        if (style === this.bodyStyle || (style !== 'dots' && style !== 'characters')) return;
+        this.bodyStyle = style;
+        if (this.reduced && this.host) this.drawStatic();
+      }
+
       motionChanged() {
         this.reduced = this.motionQuery.matches;
         if (this.reduced) {
@@ -426,6 +452,7 @@ window.__ModuleLoader__.load({
       }
 
       seedOrca() {
+        this.previousCruise = {};
         this.poseScale = 0.98;
         const heading = Math.random() * TWO_PI;
         this.orca = {
@@ -472,6 +499,13 @@ window.__ModuleLoader__.load({
         this.wakeDistance = 0;
         this.spray = [];
         this.nextSpray = 0;
+        this.entryLift = this.phase === 'enter' && !this.reduced ? ENTRY_LIFT : 0;
+        this.entryContacts = this.entryLift ? [
+          { u: 0.97, v: 0, strength: 0.6 },
+          { u: 0.67, v: -0.19, strength: 0.48 },
+          { u: 0.67, v: 0.19, strength: 0.48 },
+        ] : [];
+        for (const mark of this.entryContacts) mark.previous = this.bodyPoint(mark.u, mark.v);
       }
 
       pickTarget() {
@@ -567,7 +601,7 @@ window.__ModuleLoader__.load({
         // silhouette readable instead of showing a side-on paper-thin surface.
         const yaw = Math.atan2(Math.sin(this.orca.heading) / CAMERA_PLANE, Math.cos(this.orca.heading));
         const roll = clamp(this.bank * 0.17 + this.rollDrift, -0.22, 0.22);
-        const pitch = clamp(this.pitch, -0.1, this.phase === 'dive' ? 0.36 : 0.1);
+        const pitch = clamp(this.pitch + ENTRY_PITCH * (this.entryLift / ENTRY_LIFT), -0.1, this.phase === 'dive' ? 0.36 : 0.1);
         const c = Math.cos(yaw), s = Math.sin(yaw), cr = Math.cos(roll), sr = Math.sin(roll);
         const cp = Math.cos(pitch), sp = Math.sin(pitch);
         const xx = cp * c, xy = sr * sp * c - cr * s, xz = cr * sp * c + sr * s;
@@ -576,7 +610,7 @@ window.__ModuleLoader__.load({
         return {
           c, s, cr, sr, cp, sp, plane: CAMERA_PLANE, lift: CAMERA_LIFT,
           L: this.baseL * this.poseScale, x: this.orca.x, y: this.orca.y,
-          depth: this.depth * 0.19,
+          depth: this.depth * 0.19 - this.entryLift,
           xx, xy, xz,
           yx: yx * CAMERA_PLANE - zx * CAMERA_LIFT,
           yy: yy * CAMERA_PLANE - zy * CAMERA_LIFT,
@@ -628,6 +662,18 @@ window.__ModuleLoader__.load({
 
       updateCruise(dt) {
         const o = this.orca;
+        // Capture the incoming pose even when a dive interrupts a bank, a
+        // tailbeat or the initial settling motion.
+        const prior = this.previousCruise;
+        prior.dt = dt;
+        prior.speed = o.speed;
+        prior.bank = this.bank;
+        prior.curvature = this.curvature;
+        prior.rollDrift = this.rollDrift;
+        prior.depth = this.depth - this.entryLift / 0.19;
+        prior.pitch = this.pitch + ENTRY_PITCH * (this.entryLift / ENTRY_LIFT);
+        prior.wave = this.wave;
+        prior.strokeGain = this.strokeGain;
         const L = this.baseL * this.poseScale;
         const distance = this.target ? Math.hypot(this.target.x - o.x, this.target.y - o.y) : Infinity;
         this.targetPassing = distance > this.closestTarget + L * 0.04 ? this.targetPassing + dt : 0;
@@ -779,22 +825,73 @@ window.__ModuleLoader__.load({
       }
 
       startDive(now) {
+        // Preserve the height reached if the first message interrupts entry.
+        this.depth -= this.entryLift / 0.19;
+        this.pitch += ENTRY_PITCH * (this.entryLift / ENTRY_LIFT);
+        this.entryLift = 0;
         this.phase = 'dive';
         this.diveAt = now;
+        const prior = this.previousCruise;
+        const rate = (key, value = this[key]) => prior.dt > 0 ? (value - prior[key]) / prior.dt : 0;
         this.diveStart = {
           ...this.orca, bank: this.bank, depth: this.depth, pitch: this.pitch,
           scale: this.poseScale, gain: this.strokeGain, roll: this.rollDrift,
-          curvature: this.curvature,
+          curvature: this.curvature, wave: this.wave, turnRate: this.turnRate,
+          depthRate: rate('depth'), speedRate: rate('speed', this.orca.speed),
+          bankRate: rate('bank'), rollRate: rate('rollDrift'), pitchRate: rate('pitch'),
+          curvatureRate: rate('curvature'), waveRate: rate('wave'), gainRate: rate('strokeGain'),
         };
         this.diveProgress = 0;
         this.diveCover = 0;
+        // Track real points on the articulated snout, shoulders, dorsal fin and
+        // flukes. A fluke already underwater must rise and cross again to splash.
         this.diveMarks = [
-          { at: 0.22, u: 0.87, v: 0, strength: 0.6 },
-          { at: 0.62, u: 0.57, v: -0.11, strength: 0.8 },
-          { at: 0.72, u: 0.57, v: 0.11, strength: 0.8 },
-          { at: 1.13, u: 0.065, v: -0.115, strength: 1 },
-          { at: 1.13, u: 0.065, v: 0.115, strength: 1 },
+          { u: 0.88, v: 0, strength: 0.78 },
+          { u: 0.76, v: -0.062, strength: 0.72 },
+          { u: 0.76, v: 0.062, strength: 0.72 },
+          { u: 0.565, v: 0, strength: 0.68 },
+          { u: 0.065, v: -0.115, strength: 1 },
+          { u: 0.065, v: 0.115, strength: 1 },
         ];
+        for (const mark of this.diveMarks) mark.previous = this.bodyPoint(mark.u, mark.v);
+      }
+
+      updateContacts(marks, dt) {
+        const frame = this.projectionFrame();
+        for (const mark of marks) {
+          if (mark.emitted) continue;
+          const point = this.projectPoint(mark.u, mark.v, surfaceHeight(mark.u, mark.v), frame);
+          if (dt > 0 && mark.previous.z >= 0 && point.z < 0) {
+            this.splashAtContact(mark, point, dt);
+            mark.emitted = true;
+          }
+          mark.previous = point;
+        }
+      }
+
+      splashAtContact(mark, point, dt) {
+        const from = mark.previous;
+        const fraction = from.z / (from.z - point.z);
+        const x = from.x + (point.x - from.x) * fraction;
+        const y = from.y + (point.y - from.y) * fraction;
+        const t0 = this.clock - dt * (1 - fraction);
+        const L = this.baseL * this.poseScale;
+        const speed = clamp((from.z - point.z) / dt, 0, 0.55);
+        const strength = mark.strength * (0.7 + speed * 1.5);
+        const side = Math.sign(mark.v);
+        const heading = this.orca.heading + (side ? side * Math.PI * (mark.u < 0.1 ? 0.68 : 0.44) : 0);
+        const flow = this.waterCurrent();
+        this.surfaceRipples.push({ x, y, t0, flow, heading, strength, life: 2.15,
+          size: L * (0.13 + strength * 0.08) });
+        for (let i = 0; i < 7; i++) {
+          const grain = hash2(i + Math.round(mark.u * 100), side);
+          const angle = heading + ((i + grain * 0.6) / 6.6 - 0.5) * Math.PI * 1.1;
+          const throwSpeed = L * (0.04 + 0.055 * grain) * strength;
+          this.spray.push({ x, y, t0, vx: flow.x + Math.cos(angle) * throwSpeed,
+            vy: flow.y + Math.sin(angle) * throwSpeed * CAMERA_PLANE,
+            lift: L * (0.013 + grain * 0.023) * strength, life: 0.36 + grain * 0.32,
+            ch: grain > 0.65 ? "'" : '.', strength: strength * 1.45 });
+        }
       }
 
       updateDive(dt, now) {
@@ -802,29 +899,38 @@ window.__ModuleLoader__.load({
         const initial = this.diveStart;
         this.diveProgress = clamp(t / 2.9, 0, 1);
         this.diveCover = smooth(0.12, 2.9, t);
-        // Continue the incoming velocity, then decelerate below the surface.
-        // The head tucks first; the final tail stroke follows, without a roll.
-        const travel = initial.speed * 1.65 * (1 - Math.exp(-t / 1.65));
-        this.orca.x = initial.x + Math.cos(initial.heading) * travel;
-        this.orca.y = initial.y + Math.sin(initial.heading) * travel;
-        this.orca.speed = initial.speed * Math.exp(-t / 1.65);
-        this.bank = initial.bank * (1 - smooth(0, 1.2, t));
-        this.rollDrift = initial.roll * (1 - smooth(0, 1.2, t));
-        this.curvature = initial.curvature * (1 - smooth(0, 1.1, t));
-        this.pitch = initial.pitch + 0.28 * smooth(0, 0.85, t) - 0.09 * smooth(1.3, 2.7, t);
-        this.depth = initial.depth + 1.65 * smooth(0.12, 2.8, t);
-        this.poseScale = initial.scale * (1 - 0.14 * this.diveCover);
-        const kick = initial.gain + (1.05 - initial.gain) * smooth(0, 0.4, t);
-        this.strokeGain = kick * (1 - smooth(0.85, 1.85, t));
-        this.wave += dt * (2.6 - 1.2 * this.diveCover);
-        for (const mark of this.diveMarks) {
-          if (mark.emitted || t < mark.at) continue;
-          mark.emitted = true;
-          const point = this.bodyPoint(mark.u, mark.v);
-          this.surfaceRipples.push({ x: point.x, y: point.y, t0: this.clock,
-            heading: initial.heading, strength: mark.strength,
-            life: 2.6, size: this.baseL * 0.11, flow: this.waterCurrent() });
-        }
+        // The integral of the decaying speed also gives the distance around
+        // the incoming turn. This preserves the tangent and yaw rate at entry.
+        const coastTime = 1.05;
+        const u = t / coastTime, decay = Math.exp(-u);
+        const acceleration = 1 + coastTime * initial.speedRate / initial.speed;
+        const coast = (1 + acceleration * u) * decay;
+        const travelTime = coastTime * (-Math.expm1(-u) + acceleration * (1 - (1 + u) * decay));
+        const turn = initial.turnRate * travelTime;
+        const halfTurn = turn * 0.5;
+        const chord = initial.speed * travelTime * (Math.abs(halfTurn) < 1e-5 ? 1 : Math.sin(halfTurn) / halfTurn);
+        this.orca.x = initial.x + Math.cos(initial.heading + halfTurn) * chord;
+        this.orca.y = initial.y + Math.sin(initial.heading + halfTurn) * chord;
+        this.orca.heading = wrapAngle(initial.heading + turn);
+        this.orca.speed = initial.speed * coast;
+        this.turnRate = initial.turnRate * coast;
+
+        const carry = t * Math.exp(-t / 0.45);
+        const unbank = 1 - smooth(0, 1.9, t);
+        this.bank = (initial.bank + initial.bankRate * carry) * unbank;
+        this.rollDrift = (initial.roll + initial.rollRate * carry) * unbank;
+        this.curvature = (initial.curvature + initial.curvatureRate * carry) * unbank;
+        const tuck = smooth(0, 1.08, t);
+        const arch = Math.sin(Math.PI * this.diveProgress);
+        this.pitch = (initial.pitch + initial.pitchRate * carry) * (1 - tuck) +
+          0.26 * tuck + 0.065 * arch * arch - 0.065 * smooth(1.45, 2.9, t);
+        this.depth = initial.depth + initial.depthRate * carry + 1.65 * smooth(0, 2.9, t);
+        this.poseScale = (initial.scale - 0.2 * this.depthVel * carry) * (1 - 0.14 * this.diveCover);
+        const kick = initial.gain + initial.gainRate * carry + (1.05 - initial.gain) * smooth(0, 0.78, t);
+        this.strokeGain = Math.max(0, kick) * (1 - smooth(0.95, 2.25, t));
+        // Carry the current beat into the kick, including a tail at rest.
+        this.wave = initial.wave + 2.35 * t + (initial.waveRate - 2.35) * 0.55 * -Math.expm1(-t / 0.55);
+        this.updateContacts(this.diveMarks, dt);
         if (t >= 2.9) this.phase = 'after';
       }
 
@@ -832,12 +938,16 @@ window.__ModuleLoader__.load({
         this.raf = 0;
         if (!this.host || !this.ctx || document.hidden) return;
         this.raf = requestAnimationFrame(this.boundLoop);
-        if (now - this.lastDraw < 1000 / 30 - 0.5) return;
+        const frameInterval = this.phase === 'dive' ? 1000 / 60 : 1000 / 30;
+        const framesDue = Math.floor((now - this.lastDraw + 0.5) / frameInterval);
+        if (framesDue < 1) return;
         const elapsed = Math.min(0.1, Math.max(0, (now - this.last) / 1000));
         this.last = now;
         const steps = Math.max(1, Math.ceil(elapsed / (1 / 60)));
-        for (let i = 0; i < steps; i += 1) this.update(elapsed / steps, now);
-        this.lastDraw = now;
+        const step = elapsed / steps;
+        for (let i = 1; i <= steps; i += 1) this.update(step, now - (steps - i) * step * 1000);
+        // Retain the unused fraction of a display refresh on 75/144 Hz panels.
+        this.lastDraw += framesDue * frameInterval;
         this.draw(now);
         if (this.phase === 'done') this.destroy();
       }
@@ -847,10 +957,15 @@ window.__ModuleLoader__.load({
         this.clock += dt;
         const since = now - this.enterAt;
         this.enter = smooth(0, 1, since / 680);
-        if (this.phase === 'enter' && since > 680) this.phase = 'cruise';
-
         if (this.phase === 'enter' || this.phase === 'cruise') {
           this.updateCruise(dt);
+          if (this.phase === 'enter') {
+            if (this.entryContacts.length) {
+              this.entryLift = ENTRY_LIFT * (1 - smooth(80, 1020, since));
+              this.updateContacts(this.entryContacts, dt);
+            }
+            if (since >= 1020) this.phase = 'cruise';
+          }
         }
 
         if (this.phase === 'dive') {
@@ -864,8 +979,7 @@ window.__ModuleLoader__.load({
         }
         if (this.phase === 'after' && now - this.diveAt > 3850) this.phase = 'done';
         expire(this.surfaceRipples, this.clock);
-
-
+        if (this.phase !== 'enter' && this.phase !== 'cruise') expire(this.spray, this.clock);
       }
 
       sceneAlpha(now) {
@@ -884,21 +998,27 @@ window.__ModuleLoader__.load({
         const fade = this.sceneAlpha(now);
         const enter = this.enter;
         const alpha = enter * fade;
+        const seaAlpha = this.phase === 'enter' || this.phase === 'dive'
+          ? Math.max(enter, smooth(0, 180, now - this.enterAt)) * fade : alpha;
         const grid = this.waterGrid;
-        // The slow ambient sea is sampled at 15 Hz; the animal and wake remain
-        // at 30 Hz. Repaint the previous foreground from character data, with
-        // no full-screen bitmap cache or repeated full-screen text rasterization.
-        if (this.phase === 'cruise' && alpha === 1 && grid && grid.paintTheme === this.dark && grid.paintAlpha === alpha &&
-          this.clock >= grid.paintClock && this.clock - grid.paintClock < 1 / 15 - 0.001) {
+        // Advance the sea at 15 Hz in cruise and 30 Hz during descent. The
+        // body, contact line and spray can move between full sea repaints.
+        const waterInterval = this.phase === 'dive' ? 1 / 30 : 1 / 15;
+        if ((this.phase === 'cruise' || this.phase === 'dive') && seaAlpha === 1 && grid &&
+          grid.paintPhase === this.phase && grid.paintTheme === this.dark && grid.paintAlpha === seaAlpha &&
+          this.clock >= grid.paintClock && this.clock - grid.paintClock < waterInterval - 0.001) {
           this.restoreWater(pal);
         } else {
           ctx.clearRect(0, 0, this.w, this.h);
-          this.drawWater(now, pal, alpha);
+          this.drawWater(now, pal, seaAlpha);
         }
         this.damage.x0 = this.damage.y0 = Infinity;
         this.damage.x1 = this.damage.y1 = -Infinity;
         this.drawWake(now, pal, alpha);
-        if (this.phase !== 'after') this.drawOrca(now, pal, alpha);
+        if (this.phase !== 'after') {
+          const body = this.drawOrca(now, pal, alpha);
+          if (body) this.drawWaterline(body, pal, alpha);
+        }
         this.drawSpray(now, pal, alpha);
 
         // Local surface disturbances persist after the silhouette has sunk.
@@ -911,6 +1031,8 @@ window.__ModuleLoader__.load({
         this.enter = 1;
         this.clock = 2.2;
         if (!this.orca) this.seedOrca();
+        this.entryLift = 0;
+        if (this.reduced) this.entryContacts = [];
         this.poseScale = 0.96;
         this.wave = 0;
         this.strokeGain = 0;
@@ -1038,6 +1160,17 @@ window.__ModuleLoader__.load({
 
       paintGlyph(ctx, glyph, x, y) {
         ctx.fillText(glyph, x, y);
+        this.markDamage(x, y);
+      }
+
+      paintDot(ctx, radius, x, y) {
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, TWO_PI);
+        ctx.fill();
+        this.markDamage(x, y);
+      }
+
+      markDamage(x, y) {
         const d = this.damage, pad = this.ch;
         if (x - pad < d.x0) d.x0 = x - pad;
         if (y - pad < d.y0) d.y0 = y - pad;
@@ -1081,6 +1214,7 @@ window.__ModuleLoader__.load({
         const grid = this.prepareWater();
         grid.glyphs.fill(0);
         grid.paintClock = this.clock;
+        grid.paintPhase = this.phase;
         grid.paintTheme = this.dark;
         grid.paintAlpha = alpha;
         const { field, fc, bendX, bendY, energy, boost } = grid;
@@ -1102,11 +1236,11 @@ window.__ModuleLoader__.load({
             if (q2 > 4) return;
             const shoulder = Math.exp(-(((Math.sqrt(q2) - 1.05) / 0.26) ** 2)) * gain;
             const side = Math.sign(across) || 1;
-            const pressure = shoulder * (13 + 4 * side * this.bank);
+            const pressure = shoulder * (0.045 + 0.012 * side * this.bank) * L;
             bendX[k] += -sa * side * pressure + ca * pressure * 0.25;
             bendY[k] += ca * side * pressure + sa * pressure * 0.25;
-            energy[k] += shoulder * 0.1;
-            boost[k] += shoulder * 0.7;
+            energy[k] += shoulder * 0.22;
+            boost[k] += shoulder * 1.08;
           });
         }
         for (const r of this.tailRipples) {
@@ -1126,14 +1260,19 @@ window.__ModuleLoader__.load({
         for (const r of this.surfaceRipples) {
           const age = this.clock - r.t0, life = age / r.life;
           if (life < 0 || life >= 1) continue;
-          const radius = 5 + r.size * Math.sqrt(life);
-          const gain = r.strength * Math.pow(1 - life, 1.4);
-          this.disturbWater(grid, r.x + r.flow.x * age, r.y + r.flow.y * age, radius + 22, radius + 22, (k, dx, dy) => {
-            const dist = Math.hypot(dx, dy) || 1;
-            if (Math.abs(dist - radius) > 22) return;
-            const crest = Math.exp(-(((dist - radius) / 9) ** 2)) * gain;
-            bendX[k] += dx / dist * crest * 10; bendY[k] += dy / dist * crest * 10;
-            energy[k] += crest * 0.26; boost[k] += crest;
+          const radius = waveRadius(r.size, life);
+          const width = this.ch * 1.1;
+          const gain = r.strength * (1 - life);
+          const cx = Math.cos(r.heading), cy = Math.sin(r.heading);
+          this.disturbWater(grid, r.x + r.flow.x * age, r.y + r.flow.y * age, radius + 3 * width, radius + 3 * width, (k, dx, dy) => {
+            const dist = Math.hypot(dx, dy / CAMERA_PLANE) || 1;
+            const band = (dist - radius) / width;
+            if (Math.abs(band) > 3) return;
+            const facing = (dx * cx + dy / CAMERA_PLANE * cy) / dist;
+            const crest = Math.exp(-band * band) * gain * (0.48 + 0.52 * Math.max(0, facing));
+            bendX[k] += dx / dist * crest * r.size * 0.27;
+            bendY[k] += dy / dist * crest * r.size * 0.27;
+            energy[k] += crest * 0.48; boost[k] += crest * 1.65;
           });
         }
         const ctx = this.ctx;
@@ -1248,6 +1387,7 @@ window.__ModuleLoader__.load({
         if (!this.glyphBuffer || this.glyphBuffer.score.length < count) {
           const capacity = Math.ceil(count / 1024) * 1024;
           this.glyphBuffer = { score: new Float32Array(capacity), index: new Int32Array(capacity),
+            glyphs: new Uint8Array(capacity), lastGlyphs: new Uint8Array(capacity), glyphTime: -Infinity,
             light: new Float32Array(capacity), depth: new Float32Array(capacity), touched: new Int32Array(capacity), used: 0 };
           this.glyphBuffer.score.fill(-Infinity);
         }
@@ -1302,7 +1442,13 @@ window.__ModuleLoader__.load({
         const waterMix = clamp(this.depth * 0.4 + cover * 0.65, 0, 0.85);
         const ink = rgbCss(mixRgb(pal.inkRgb, pal.waterRgb, waterMix));
         const white = rgbCss(mixRgb(pal.patchRgb, pal.waterRgb, waterMix));
-        const bodyAlpha = alpha * (1 - smooth(0.62, 1, cover)) * (1 - Math.min(this.depth, 0.8) * 0.28);
+        const bodyAlpha = alpha * (1 - smooth(0.78, 1, cover)) * (1 - Math.min(this.depth, 0.8) * 0.28);
+        const dots = this.bodyStyle === 'dots';
+        // Filled circles have denser centers than font strokes, especially
+        // against the light sea. Keep the radius ramp for the flank markings.
+        const dotOpacity = dots ? (this.dark ? 0.92 : 0.8) : 1;
+        const glyphTime = this.clock * BODY_GLYPH_HZ;
+        if (!dots) buffer.glyphs.fill(0, 0, count);
         ctx.save();
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -1327,29 +1473,86 @@ window.__ModuleLoader__.load({
           const submerged = clamp(-z * 5, 0, 0.95);
           // Geometric depth and pitch hide the nose before the tail. A final
           // global dissolve only removes the last submerged traces.
-          const visibility = 1 - smooth(0.12, 0.4, -z);
-          const tone = clamp(point.tone * (0.65 + light * 0.4) + caustic * 0.1, 0, 1);
+          const visibility = 1 - smooth(0.12 - cover * 0.095, 0.4 - cover * 0.075, -z);
+          const tone = clamp(point.tone * (0.65 + light * 0.4), 0, 1);
           const a = (0.32 + point.tone * 0.66) * shade * bodyAlpha * visibility * (1 - submerged * 0.3);
           if (point.patch > 0.44 && point.tone > 0.55) {
             if (this.dark) {
               ctx.fillStyle = white;
-              ctx.globalAlpha = clamp((0.65 + point.patch * 0.3) * shade * bodyAlpha * visibility, 0, 1);
-              this.paintGlyph(ctx, PATCH_GLYPHS[Math.floor(key * 4)], x, y);
+              ctx.globalAlpha = clamp((0.65 + point.patch * 0.3) * shade * bodyAlpha * visibility, 0, 1) * dotOpacity;
+              if (dots) this.paintDot(ctx, this.cw * 0.47, x, y);
+              else this.paintGlyph(ctx, PATCH_GLYPHS[Math.floor(key * 4)], x, y);
               ctx.fillStyle = ink;
             }
           } else {
-            const density = Math.round(1 + tone * 14 + (light - 0.5) * 2 + caustic * 2 - submerged * 2);
-            const idx = clamp(density + (key > 0.8 ? 1 : 0), 1, GLYPHS.length - 1);
-            ctx.globalAlpha = clamp(a * (this.dark ? 1 : 1.35), 0, 1);
-            this.paintGlyph(ctx, GLYPHS[idx], x, y);
+            ctx.globalAlpha = clamp(a * (this.dark ? 1 : 1.35), 0, 1) * dotOpacity;
+            if (dots) {
+              this.paintDot(ctx, this.cw * (0.22 + tone * 0.21), x, y);
+            } else {
+              const density = Math.round(1 + tone * 14 + (light - 0.5) * 2 + caustic - submerged * 2);
+              let idx = clamp(density + (key > 0.8 ? 1 : 0), 1, GLYPHS.length - 1);
+              // Stagger texture updates across the visible cells. Geometry,
+              // patch boundaries and lighting still follow every motion frame.
+              if (Math.floor(glyphTime + key) === Math.floor(buffer.glyphTime + key)) {
+                const pc = c - buffer.cStart, pr = r - buffer.rStart;
+                if (pc >= 0 && pc < buffer.cols && pr >= 0 && pr < buffer.rows) {
+                  idx = buffer.lastGlyphs[pr * buffer.cols + pc] || idx;
+                }
+              }
+              buffer.glyphs[k] = idx;
+              this.paintGlyph(ctx, GLYPHS[idx], x, y);
+            }
           }
-          // Surface grain visibly crosses submerged parts, instead of the
-          // animal always being pasted over the water as one opaque layer.
-          if (submerged > 0.08 && caustic > 0.25 && key < submerged * 0.6) {
-            ctx.fillStyle = `rgb(${pal.water})`;
-            ctx.globalAlpha = submerged * caustic * alpha * 0.44;
-            this.paintGlyph(ctx, key < 0.2 ? '~' : '-', x, y);
-            ctx.fillStyle = ink;
+        }
+        // The projection bounds move with the whale. Retain their origin so
+        // a held glyph is only reused at the same screen cell on the next frame.
+        buffer.glyphTime = dots ? -Infinity : glyphTime;
+        if (!dots) {
+          const previous = buffer.lastGlyphs;
+          buffer.lastGlyphs = buffer.glyphs;
+          buffer.glyphs = previous;
+        }
+        buffer.cStart = cStart; buffer.rStart = rStart;
+        buffer.cols = cols; buffer.rows = rows;
+        ctx.restore();
+        return buffer;
+      }
+
+      drawWaterline(body, pal, alpha) {
+        const grid = this.waterGrid;
+        if (!grid) return;
+        const { depth, score, cols, rows } = body;
+        const ctx = this.ctx;
+        ctx.save();
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = this.font;
+        const crest = `rgb(${pal.crest})`, water = `rgb(${pal.water})`;
+        const dive = this.phase === 'dive';
+        for (let n = 0; n < body.used; n++) {
+          const k = body.touched[n], z = depth[k];
+          if (z >= 0 || z < -0.27) continue;
+          const c = k % cols, r = (k / cols) | 0;
+          const gc = c + body.cStart, gr = r + body.rStart;
+          if (gc >= grid.cols || gr >= grid.rows) continue;
+          const cell = gr * grid.cols + gc;
+          // A wet cell beside a dry one is the moving intersection of the
+          // articulated back with the sea plane, including during ordinary turns.
+          const contact = (c > 0 && score[k - 1] > -Infinity && depth[k - 1] >= 0) ||
+            (c + 1 < cols && score[k + 1] > -Infinity && depth[k + 1] >= 0) ||
+            (r > 0 && score[k - cols] > -Infinity && depth[k - cols] >= 0) ||
+            (r + 1 < rows && score[k + cols] > -Infinity && depth[k + cols] >= 0);
+          const grain = grid.grain[cell];
+          if (contact && grain > 0.28) {
+            ctx.fillStyle = crest;
+            ctx.globalAlpha = alpha * (dive ? 0.76 : 0.47) * (0.6 + grain * 0.4);
+            this.paintGlyph(ctx, grain > 0.64 ? '~' : '-', gc * this.cw, gr * this.ch);
+          } else if (grid.glyphs[cell]) {
+            // Repaint the actual sea texture above wet skin. The visible
+            // crest continues at the same jittered coordinates on either side.
+            const wet = smooth(0, 0.075, -z) * (1 - smooth(0.12, 0.27, -z));
+            ctx.globalAlpha = grid.opacity[cell] * wet * (dive ? 1 : 0.58);
+            ctx.fillStyle = water;
+            this.paintGlyph(ctx, WATER_GLYPHS[grid.glyphs[cell] - 1], grid.x[cell], grid.y[cell]);
           }
         }
         ctx.restore();
@@ -1368,14 +1571,15 @@ window.__ModuleLoader__.load({
           const age = this.clock - sp.t0;
           if (age < 0 || age > sp.life) continue;
           const x = sp.x + sp.vx * age;
-          const y = sp.y + sp.vy * age;
+          const p = age / sp.life;
+          const y = sp.y + sp.vy * age - (sp.lift || 0) * 4 * p * (1 - p);
           const a =
-            Math.pow(1 - age / sp.life, 1.4) *
-            0.5 *
+            Math.pow(1 - p, sp.lift ? 0.8 : 1.4) *
+            (sp.lift ? 0.8 : 0.5) *
             Math.min(1.8, sp.strength || 1) *
             alpha;
           if (a < 0.012) continue;
-          ctx.globalAlpha = a;
+          ctx.globalAlpha = Math.min(1, a);
           this.paintGlyph(ctx, sp.ch, x, y);
         }
         ctx.restore();
@@ -1393,17 +1597,19 @@ window.__ModuleLoader__.load({
           const age = this.clock - ripple.t0;
           const p = age / ripple.life;
           if (p < 0 || p >= 1) continue;
-          const radius = 5 + ripple.size * Math.sqrt(p);
-          const a = ripple.strength * Math.pow(1 - p, 1.6) * smooth(0, 0.13, age) * alpha * 0.48;
-          const count = Math.max(16, Math.round(TWO_PI * radius / (this.cw * 1.6)));
-          for (let j = 0; j < count; j += 1) {
-            const th = j / count * TWO_PI;
-            const key = hash2(j, Math.round(ripple.t0 * 19));
-            if (key < 0.16) continue;
-            const r = radius * (1 + Math.sin(th * 3 + ripple.heading) * 0.06);
-            ctx.globalAlpha = a * (0.65 + key * 0.35);
-            this.paintGlyph(ctx, key < 0.6 ? '~' : '.', ripple.x + ripple.flow.x * age + Math.cos(th) * r,
-              ripple.y + ripple.flow.y * age + Math.sin(th) * r * CAMERA_PLANE);
+          const radius = waveRadius(ripple.size, p);
+          const a = ripple.strength * (1 - p) * smooth(0, 0.07, age) * alpha * 0.78;
+          // Each fleck follows its own outward ray for the whole life of the
+          // wave. A sparse initial crest opens into a broken fan away from the hull.
+          const count = Math.max(18, Math.round(Math.PI * ripple.size / (this.cw * 1.45)));
+          for (let j = 0; j < count; j++) {
+            const key = hash2(j, Math.round(ripple.t0 * 29));
+            if (key > 0.12 + radius / ripple.size * 0.85) continue;
+            const offset = ((j + key * 0.5) / count - 0.5) * Math.PI * 1.38;
+            const th = ripple.heading + offset;
+            ctx.globalAlpha = Math.min(1, a * (0.4 + Math.cos(offset * 0.65) * 0.6));
+            this.paintGlyph(ctx, key < 0.6 ? '~' : '.', ripple.x + ripple.flow.x * age + Math.cos(th) * radius,
+              ripple.y + ripple.flow.y * age + Math.sin(th) * radius * CAMERA_PLANE);
           }
         }
         ctx.restore();
@@ -1414,21 +1620,48 @@ window.__ModuleLoader__.load({
 
     function apply(cordis) {
       const encounter = new Encounter();
+      const listeners = new Set();
+      const getStyle = () => encounter.bodyStyle;
+      const subscribeStyle = listener => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      };
+      const updateStyle = value => {
+        if (value === encounter.bodyStyle) return;
+        encounter.setBodyStyle(value);
+        for (const listener of listeners) listener();
+      };
+      const saveStyle = value => {
+        try {
+          window.localStorage.setItem(BODY_STYLE_KEY, value);
+        } catch {
+          // Keep the choice for this window when storage is unavailable.
+        }
+        updateStyle(value);
+      };
+      cordis.effect(() => cordis.locale.register(LOCALE, {
+        zh: { style: '虎鲸外观', characters: '字符', dots: '圆点' },
+        en: { style: 'Orca style', characters: 'Characters', dots: 'Dots' },
+      }));
       const style = document.createElement('style');
-      style.dataset.plugin = '@sherl98/dsh-orca-ocean';
+      style.dataset.plugin = PACKAGE_NAME;
       style.textContent = CSS;
 
       cordis.effect(() => {
         document.head.appendChild(style);
+        const onStorage = event => {
+          if (event.key === BODY_STYLE_KEY || event.key === null) updateStyle(readBodyStyle());
+        };
+        window.addEventListener('storage', onStorage);
         return () => {
+          window.removeEventListener('storage', onStorage);
           style.remove();
           encounter.destroy();
         };
       });
 
-      function HeroProbe(props) {
+      function HeroProbe({ sessionId }) {
         const ref = React.useRef(null);
-        const sessionId = props && props.sessionId;
         React.useEffect(() => {
           const el = ref.current;
           const host = el && el.closest('[data-conversation-region="chat"]');
@@ -1436,11 +1669,19 @@ window.__ModuleLoader__.load({
           encounter.show(host);
           return () => encounter.hide(host);
         }, [sessionId]);
-        return h('span', {
-          ref,
-          'aria-hidden': 'true',
-          style: { display: 'none' },
-        });
+        return h('span', { ref, hidden: true, 'aria-hidden': true });
+      }
+
+      function BodyStyleSettings({ t }) {
+        const value = React.useSyncExternalStore(subscribeStyle, getStyle);
+        return h('label', { className: 'orca-body-style' },
+          t('style'),
+          h('select',
+            { value, onChange: event => saveStyle(event.currentTarget.value) },
+            h('option', { value: 'characters' }, t('characters')),
+            h('option', { value: 'dots' }, t('dots')),
+          ),
+        );
       }
 
       cordis.effect(() =>
@@ -1451,8 +1692,16 @@ window.__ModuleLoader__.load({
           ),
         ),
       );
+      cordis.effect(() =>
+        cordis.slots.inject('plugins.bundle.config', () =>
+          cordis.slots.register(
+            { name: 'plugins.bundle.config', key: PACKAGE_NAME, locale: LOCALE },
+            BodyStyleSettings,
+          ),
+        ),
+      );
     }
 
-    return { inject: ['slots'], apply };
+    return { inject: ['slots', 'locale'], apply };
   },
 });

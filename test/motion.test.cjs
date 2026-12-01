@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
 const client = fs.readFileSync(path.join(root, 'client.js'), 'utf8');
 // Expose the internal simulator only inside the test VM, never in the plugin.
-const source = client.replace("return { inject: ['slots'], apply };", 'return { Encounter, palette };');
+const source = client.replace("return { inject: ['slots', 'locale'], apply };", 'return { Encounter, palette };');
 
 function encounter(seed, w = 1600, h = 1000) {
   let state = seed;
@@ -47,6 +47,46 @@ test('distributed client is built from the current template and mask', () => {
   const template = fs.readFileSync(path.join(root, 'client.template.js'), 'utf8');
   const mask = JSON.parse(fs.readFileSync(path.join(root, 'mask.json'), 'utf8'));
   assert.equal(client, template.replace('__MASK__', JSON.stringify(mask)));
+});
+
+test('the bundle settings edit the existing preference and the hero stays hidden', () => {
+  const packageName = JSON.parse(fs.readFileSync(path.join(root, 'package.json'))).name;
+  const key = 'dsh-orca-ocean.body-style';
+  const storage = new Map([[key, 'dots']]);
+  const slots = new Map();
+  const events = new Map();
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useRef: () => ({ current: null }), useEffect() {},
+    useSyncExternalStore: (_, getSnapshot) => getSnapshot(),
+  };
+  let plugin;
+  vm.runInNewContext(client, {
+    window: {
+      __ModuleLoader__: { load({ factory }) { plugin = factory(() => react); } },
+      localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+      addEventListener: (name, fn) => events.set(name, fn),
+      matchMedia: () => ({ matches: false }),
+    },
+    document: { createElement: () => ({ dataset: {} }), head: { appendChild() {} } },
+  });
+  plugin.apply({
+    effect: run => run(), locale: { register() {} },
+    slots: { inject: (_, run) => run(), register: (meta, render) => slots.set(meta.name, { meta, render }) },
+  });
+  const home = slots.get('conversation.hero.options').render({ sessionId: 'new' });
+  assert.equal(home.props.hidden, true);
+  assert.equal(home.children.length, 0);
+  const settings = slots.get('plugins.bundle.config');
+  assert.equal(settings.meta.key, packageName);
+  const select = () => settings.render({ t: key => key }).children.find(child => child.type === 'select');
+  assert.equal(select().props.value, 'dots');
+  select().props.onChange({ currentTarget: { value: 'characters' } });
+  assert.equal(storage.get(key), 'characters');
+  assert.equal(select().props.value, 'characters');
+  storage.set(key, 'dots');
+  events.get('storage')({ key });
+  assert.equal(select().props.value, 'dots');
 });
 
 test('long swims return from edges, stay finite and move along the body heading', () => {
@@ -237,6 +277,58 @@ test('a stationary animal changes its glyphs and silhouette through strokes and 
   assert.ok(changed(stroked, rolled) > stroked.size * 0.3);
 });
 
+test('body characters hold between texture samples while the silhouette moves', () => {
+  const e = encounter(4);
+  e.dark = true;
+  e.depth = 0;
+  e.orca.heading = 0;
+  e.clock = 2;
+  e.strokeGain = 1;
+  const body = () => {
+    const cells = new Map();
+    e.ctx = { save() {}, restore() {}, fillText(ch, x, y) { cells.set(`${x},${y}`, ch); } };
+    e.drawOrca(0, e.palette(true), 1);
+    return cells;
+  };
+  const before = body();
+  e.wave += 0.6;
+  e.orca.x += e.cw * 0.5;
+  const held = body();
+  e.clock += 0.15;
+  const refreshed = body();
+  let retained = 0;
+  for (const [pos, ch] of before) {
+    if (held.get(pos) === ch && refreshed.has(pos) && refreshed.get(pos) !== ch) retained++;
+  }
+  assert.ok([...held.keys()].some(pos => !before.has(pos)), 'the silhouette moves immediately');
+  assert.ok(retained > 20, 'interior cells keep their old characters until their texture update');
+});
+
+test('dots follow the character silhouette and keep its light and dark markings', () => {
+  const e = encounter(3);
+  e.depth = 0;
+  for (const dark of [true, false]) {
+    e.dark = dark;
+    const palette = e.palette(dark);
+    e.setBodyStyle('characters');
+    const glyphs = capture(e, () => e.drawOrca(0, palette, 1));
+    const dots = new Map();
+    const colors = new Set();
+    e.setBodyStyle('dots');
+    e.ctx = {
+      save() {}, restore() {}, beginPath() {}, fill() {},
+      arc(x, y, radius) { dots.set(`${x},${y}`, radius); colors.add(this.fillStyle); },
+      fillText() { assert.fail('body dots should be drawn as circles'); },
+    };
+    e.drawOrca(0, palette, 1);
+    assert.deepEqual(new Set(dots.keys()), new Set(glyphs.keys()));
+    assert.ok(dots.size > 500);
+    assert.ok([...dots.values()].every(radius => radius > 0 && radius <= e.cw / 2));
+    assert.ok(new Set([...dots.values()].map(radius => radius.toFixed(1))).size > 3);
+    assert.equal(colors.size, dark ? 2 : 1);
+  }
+});
+
 test('shed vortices change the ambient wave field without drawing the wake overlay', () => {
   const e = encounter(8);
   e.cols = Math.ceil(e.w / e.cw) + 1; e.rows = Math.ceil(e.h / e.ch) + 1;
@@ -301,6 +393,76 @@ test('dive continues the incoming pose and velocity, sinks nose first and clears
   assert.equal(e.surfaceRipples.length, 0);
 });
 
+test('the dive carries the heading and fluke velocity through an interrupted entry or turn', () => {
+  for (const elapsed of [0.5, 7]) {
+    const e = encounter(4);
+    e.phase = 'enter';
+    e.seedOrca();
+    const dt = 1 / 240;
+    for (let i = 1; i < elapsed / dt; i++) e.update(dt, i * dt * 1000);
+    const tail = () => e.bodyPoint(0.065, 0.115);
+    const before = tail();
+    e.update(dt, elapsed * 1000);
+    const contact = tail();
+    const heading = e.orca.heading, turnRate = e.turnRate;
+    e.startDive(elapsed * 1000);
+    e.updateDive(0, elapsed * 1000);
+    assert.ok(Math.hypot(tail().x - contact.x, tail().y - contact.y) < 1e-8);
+    const next = 0.0001;
+    e.update(next, (elapsed + next) * 1000);
+    const after = tail();
+    const velocityChange = Math.hypot(
+      (after.x - contact.x) / next - (contact.x - before.x) / dt,
+      (after.y - contact.y) / next - (contact.y - before.y) / dt,
+    );
+    assert.ok(velocityChange < 1, `fluke velocity changed by ${velocityChange} px/s`);
+    assert.ok(Math.abs(Math.sin(e.orca.heading - heading) / next - turnRate) < 0.001);
+  }
+});
+
+test('entry waves and spray originate where the animated body crosses the surface', () => {
+  const e = encounter(6);
+  e.phase = 'enter';
+  e.seedOrca();
+  for (let i = 1; i <= 65; i++) {
+    const previous = e.entryContacts.map(mark => e.bodyPoint(mark.u, mark.v));
+    const before = e.surfaceRipples.length;
+    e.update(1 / 60, i * 1000 / 60);
+    const origins = [];
+    for (const [index, mark] of e.entryContacts.entries()) {
+      const a = previous[index], b = e.bodyPoint(mark.u, mark.v);
+      if (a.z < 0 || b.z >= 0) continue;
+      const f = a.z / (a.z - b.z);
+      origins.push({ x: a.x + f * (b.x - a.x), y: a.y + f * (b.y - a.y) });
+    }
+    const rings = e.surfaceRipples.slice(before);
+    assert.equal(rings.length, origins.length);
+    for (const [index, ring] of rings.entries()) {
+      assert.ok(Math.hypot(ring.x - origins[index].x, ring.y - origins[index].y) < 1e-5);
+      assert.ok(e.spray.some(drop => drop.x === ring.x && drop.y === ring.y && drop.lift > 0));
+    }
+  }
+  assert.equal(e.phase, 'cruise');
+  assert.ok(e.surfaceRipples.length >= 2);
+  e.cols = Math.ceil(e.w / e.cw) + 1;
+  e.rows = Math.ceil(e.h / e.ch) + 1;
+  const water = () => e.drawWater(0, e.palette(true), 1);
+  const disturbed = capture(e, water);
+  e.surfaceRipples.length = 0;
+  assert.ok(changed(disturbed, capture(e, water)) > 25, 'entry changes the sea underneath the foam');
+});
+
+test('an already submerged whale produces no impact spray or new surface rings', () => {
+  const e = encounter(7);
+  e.depth = 3;
+  e.startDive(0);
+  for (let i = 1; i <= 180; i++) {
+    e.update(1 / 60, i * 1000 / 60);
+    assert.equal(e.surfaceRipples.length, 0);
+    assert.equal(e.spray.length, 0);
+  }
+});
+
 
 test('water continues moving without an animal and reuses the lattice until resize', () => {
   const e = encounter(8);
@@ -363,6 +525,15 @@ test('high refresh displays do not run extra simulation or rendering work', () =
   assert.equal(draws, 30);
   assert.ok(updates <= 90);
   assert.ok(Math.abs(elapsed - 1) < 1e-9);
+  e.startDive(1000);
+  draws = 0;
+  elapsed = 0;
+  for (let i = 1; i <= 120; i++) e.loop(1000 + i * 1000 / 120);
+  assert.equal(draws, 60);
+  assert.ok(Math.abs(elapsed - 1) < 1e-9);
+  draws = 0;
+  for (let i = 1; i <= 75; i++) e.loop(2000 + i * 1000 / 75);
+  assert.equal(draws, 60);
 });
 
 test('water time interpolation remains accurate and avoids resampling unchanged times', () => {
@@ -401,7 +572,7 @@ test('body projection storage is bounded by the animal instead of the viewport',
   }
 });
 
-test('ambient cache preserves 30 Hz foreground and invalidates on theme or dive', () => {
+test('ambient cache keeps moving foregrounds smooth and invalidates on theme or dive', () => {
   const e = encounter(8, 1000, 700);
   e.cols = Math.ceil(e.w / e.cw) + 1; e.rows = Math.ceil(e.h / e.ch) + 1;
   e.clock = 3; e.enter = 1;
@@ -432,5 +603,12 @@ test('ambient cache preserves 30 Hz foreground and invalidates on theme or dive'
   e.clock += 1 / 30;
   e.startDive(1000);
   e.draw(1000);
+  assert.equal(e.waterGrid.paintClock, e.clock);
+  const diveAt = e.clock;
+  e.clock += 1 / 60;
+  e.draw(1017);
+  assert.equal(e.waterGrid.paintClock, diveAt);
+  e.clock += 1 / 60;
+  e.draw(1033);
   assert.equal(e.waterGrid.paintClock, e.clock);
 });
